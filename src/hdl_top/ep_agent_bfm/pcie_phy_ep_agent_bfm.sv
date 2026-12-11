@@ -22,9 +22,7 @@ module pcie_phy_ep_agent_bfm #(parameter int EP_ID = 0)(pcie_phy_if intf);
     .pclk(intf.pclk), .preset_n(intf.preset_n),
     .RX_P(intf.RX_P[PCIE_MAX_LANES-1:0]), .RX_N(intf.RX_N[PCIE_MAX_LANES-1:0])
   );
- //unused lanes assigned to 0
-  assign intf.TX_P[31:PCIE_MAX_LANES] = '0;
-  assign intf.TX_N[31:PCIE_MAX_LANES] = '0;
+
 
   initial begin
     $display("[%0t] PCIE_PHY_EP_AGENT_BFM : Instantiated - registering driver_bfm/monitor_bfm handles into config_db", $time);
