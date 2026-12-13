@@ -1452,6 +1452,9 @@ interface pcie_phy_rc_monitor_bfm
             bit eieos_aligned;
             monitor_wait_for_128b130b_eieos_alignment(eieos_aligned);
             if (!eieos_aligned) begin next_state = DETECT_ST; return; end
+            // Discard the pre-edge sample of EIEOS's final bit; the TS header
+            // is visible to the monitor on the next sampled clock edge.
+            @(rcMonCb);
         end
         recovery_wait_ts(1'b0, "Recovery.RcvrLock", ok);
         if (ok) begin

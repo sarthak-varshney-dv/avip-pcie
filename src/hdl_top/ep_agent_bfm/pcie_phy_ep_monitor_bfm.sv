@@ -771,6 +771,9 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
     ts_attempt_cnt = 0;
     link_latched = 1'b0;
     configured_link_number = PAD_SYMBOL;
+    // Polling.Configuration can end when the peer cuts its TX task mid-symbol.
+    // Reacquire COM at this substate boundary before counting Linkwidth TS1s.
+    symbol_lock_acquired = 1'b0;
 
     forever begin
       monitor_receive_ts(rx_bytes, rx_lane_number, rx_valid);
@@ -1348,6 +1351,9 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
       bit eieos_aligned;
       monitor_wait_for_128b130b_eieos_alignment(eieos_aligned);
       if (!eieos_aligned) begin next_state = DETECT_ST; return; end
+      // Discard the pre-edge sample of EIEOS's final bit; the TS header
+      // is visible to the monitor on the next sampled clock edge.
+      @(epMonCb);
     end
     recovery_wait_ts(1'b0, "Recovery.RcvrLock", ok);
     if (ok) begin
