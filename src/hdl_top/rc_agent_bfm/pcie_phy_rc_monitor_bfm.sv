@@ -141,6 +141,7 @@ interface pcie_phy_rc_monitor_bfm
   bit                  equalization_done_this_speed;
   bit [7:0]            negotiated_tx_preset;
   recovery_substate_e  current_recovery_substate;
+  bit                  recovery_idle_preobserved;
   bit [7:0]            mod_win     [0:15];
   bit                  mod_win_err [0:15];
 
@@ -182,12 +183,32 @@ interface pcie_phy_rc_monitor_bfm
     equalization_done_this_speed = 1'b0;
     negotiated_tx_preset         = 8'h00;
     current_recovery_substate    = RECOVERY_RCVR_LOCK;
+    recovery_idle_preobserved    = 1'b0;
     endtask : default_values
 
     function automatic int get_active_lanes();
         if (rc_agent_cfg_h == null) return 1;
         return rc_agent_cfg_h.active_lanes;
     endfunction : get_active_lanes
+
+    // Watch for Recovery.Speed Electrical Idle while a configuration parser
+    // is waiting for the next 8b/10b ordered set or idle symbol.
+    task automatic wait_for_monitor_electrical_idle(output bit idle_seen);
+        bit all_lanes_idle;
+        idle_seen = 1'b0;
+        forever begin
+            @(rcMonCb);
+            all_lanes_idle = 1'b1;
+            for (int lane = 0; lane < get_active_lanes(); lane++) begin
+                if (!((rcMonCb.RX_P[lane] === 1'b0) && (rcMonCb.RX_N[lane] === 1'b0)))
+                    all_lanes_idle = 1'b0;
+            end
+            if (all_lanes_idle) begin
+                idle_seen = 1'b1;
+                return;
+            end
+        end
+    endtask : wait_for_monitor_electrical_idle
 
     function automatic bit [7:0] decode_8b10b_symbol
     (
@@ -1105,7 +1126,7 @@ interface pcie_phy_rc_monitor_bfm
         end
     endtask : monitor_configuration_complete
 
-    task automatic monitor_configuration_idle
+    task automatic monitor_configuration_idle_8b10b
     (
         output ltssm_state_e next_state
     );
@@ -1188,6 +1209,38 @@ interface pcie_phy_rc_monitor_bfm
                 next_state = DETECT_ST;
                 return;
             end
+        end
+    endtask : monitor_configuration_idle_8b10b
+
+    // The driver and monitor state machines may leave Configuration.Idle on
+    // different sampled edges. Let the monitor recognize the partner's
+    // Recovery.Speed Electrical Idle while the 8b/10b parser is active.
+    task automatic monitor_configuration_idle
+    (
+        output ltssm_state_e next_state,
+        output recovery_substate_e next_recovery_substate
+    );
+        bit partner_idle_seen;
+
+        next_recovery_substate = RECOVERY_RCVR_LOCK;
+        partner_idle_seen = 1'b0;
+        fork : configuration_idle_or_recovery_speed
+            begin
+                monitor_configuration_idle_8b10b(next_state);
+            end
+            begin
+                wait_for_monitor_electrical_idle(partner_idle_seen);
+            end
+        join_any
+        disable configuration_idle_or_recovery_speed;
+
+        if (partner_idle_seen) begin
+            `uvm_info(name, "Configuration.Idle interrupted by Recovery.Speed Electrical Idle", UVM_LOW)
+            next_state = RECOVERY_ST;
+            next_recovery_substate = RECOVERY_SPEED;
+            symbol_lock_acquired = 1'b0;
+            current_recovery_substate = RECOVERY_SPEED;
+            recovery_idle_preobserved = 1'b1;
         end
     endtask : monitor_configuration_idle
 
@@ -1336,6 +1389,7 @@ interface pcie_phy_rc_monitor_bfm
         changed_speed_recovery       = 1'b0;
         successful_speed_negotiation = 1'b0;
         directed_speed_change        = 1'b0;
+        recovery_idle_preobserved    = 1'b0;
         current_recovery_substate    = RECOVERY_RCVR_LOCK;
         `uvm_info(name, $sformatf("L0 -> Recovery entry at %s", current_speed.name()), UVM_LOW)
     endtask : recovery_entry
@@ -1585,7 +1639,14 @@ interface pcie_phy_rc_monitor_bfm
       current_recovery_substate = RECOVERY_SPEED;
 
       `uvm_info(name, $sformatf("ENTER Recovery.Speed (%s -> next step)", current_speed.name()), UVM_LOW)
-      wait_for_recovery_electrical_idle(partner_idle_seen);
+      if (recovery_idle_preobserved) begin
+        // Configuration.Idle already sampled the first Electrical Idle edge.
+        partner_idle_seen = 1'b1;
+        recovery_idle_preobserved = 1'b0;
+      end
+      else begin
+        wait_for_recovery_electrical_idle(partner_idle_seen);
+      end
       if (!partner_idle_seen) begin
         `uvm_error(name, "Recovery.Speed monitor timeout waiting for partner Electrical Idle")
         next_state = DETECT_ST;
@@ -1658,6 +1719,9 @@ interface pcie_phy_rc_monitor_bfm
         cnt = 0;
         start_time = $time;
         timeout_window = pcie_phy_recovery_eq_timeout_ms(PORT_RC, phase_e, current_speed) * 1ms;
+        // The preceding substate can return on the final bit of a TS block.
+        // Drain its stale sample so this parser starts at the next block header.
+        @(rcMonCb);
         forever begin
             monitor_receive_128b130b_ts(mod_rx, mod_valid);
             if (mod_valid && (mod_rx.id == MOD_TS1_ID || mod_rx.id == MOD_TS2_ID) &&

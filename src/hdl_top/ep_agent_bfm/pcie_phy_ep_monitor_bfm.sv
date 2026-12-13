@@ -1119,7 +1119,7 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
   //=======================================================
   // Task: monitor_configuration_idle
   //=======================================================
-  task automatic monitor_configuration_idle(output ltssm_state_e next_state);
+  task automatic monitor_configuration_idle_8b10b(output ltssm_state_e next_state);
     bit [9:0] raw_symbol [0:PCIE_MAX_LANES-1];
     bit [7:0] rx_byte [0:PCIE_MAX_LANES-1];
     bit is_k [0:PCIE_MAX_LANES-1];
@@ -1199,6 +1199,36 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
         next_state = DETECT_ST;
         return;
       end
+    end
+  endtask : monitor_configuration_idle_8b10b
+
+  // Configuration.Idle can overlap a Recovery.Speed request if the local
+  // state monitor is behind the LTSSM driver. Race the 8b/10b parser against
+  // Electrical Idle so it can hand off instead of timing out while searching
+  // for idle symbols that are no longer being sent.
+  task automatic monitor_configuration_idle(output ltssm_state_e next_state,
+                                             output recovery_substate_e next_recovery_substate);
+    bit partner_idle_seen;
+
+    next_recovery_substate = RECOVERY_RCVR_LOCK;
+    partner_idle_seen = 1'b0;
+    fork : configuration_idle_or_recovery_speed
+      begin
+        monitor_configuration_idle_8b10b(next_state);
+      end
+      begin
+        wait_for_monitor_electrical_idle(partner_idle_seen);
+      end
+    join_any
+    disable configuration_idle_or_recovery_speed;
+
+    if (partner_idle_seen) begin
+      `uvm_info(name, "Configuration.Idle interrupted by Recovery.Speed Electrical Idle", UVM_LOW)
+      next_state = RECOVERY_ST;
+      next_recovery_substate = RECOVERY_SPEED;
+      symbol_lock_acquired = 1'b0;
+      current_recovery_substate = RECOVERY_SPEED;
+      recovery_idle_preobserved = 1'b1;
     end
   endtask : monitor_configuration_idle
 
@@ -1651,7 +1681,9 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
       // Upstream Phase 1 transmits EC=01 while receiving the Downstream
       // Phase 2 request (EC=10), so the two ports can advance independently.
       1: begin this_sub = RECOVERY_EQ_PHASE1; nxt_sub = RECOVERY_EQ_PHASE2; exp_ec = EC_PHASE2; pname = "Phase 1"; phase_e = EQ_PHASE1; end
-      2: begin this_sub = RECOVERY_EQ_PHASE2; nxt_sub = RECOVERY_EQ_PHASE3; exp_ec = EC_PHASE2;   pname = "Phase 2"; phase_e = EQ_PHASE2; end
+      // Upstream Phase 2 transmits EC=10 while receiving the Downstream
+      // Phase 3 request (EC=11).
+      2: begin this_sub = RECOVERY_EQ_PHASE2; nxt_sub = RECOVERY_EQ_PHASE3; exp_ec = EC_PHASE3;   pname = "Phase 2"; phase_e = EQ_PHASE2; end
       default: begin this_sub = RECOVERY_EQ_PHASE3; nxt_sub = RECOVERY_RCVR_LOCK; exp_ec = EC_PHASE3; pname = "Phase 3"; phase_e = EQ_PHASE3; end
     endcase
 
@@ -1662,6 +1694,9 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
     cnt = 0;
     start_time = $time;
     timeout_window = pcie_phy_recovery_eq_timeout_ms(PORT_EP, phase_e, current_speed) * 1ms;
+    // The preceding substate can return on the final bit of a TS block.
+    // Drain its stale sample so this parser starts at the next block header.
+    @(epMonCb);
     forever begin
       monitor_receive_128b130b_ts(mod_rx, mod_valid);
       if (mod_valid && (mod_rx.id == MOD_TS1_ID || mod_rx.id == MOD_TS2_ID) &&

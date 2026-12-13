@@ -29,6 +29,7 @@ class pcie_phy_rc_monitor_proxy extends uvm_monitor;
   extern virtual function void connect_phase(uvm_phase phase);
   extern virtual task run_phase(uvm_phase phase);
   extern virtual function void reset_ltssm_tracking();
+  extern function ltssm_state_e get_current_ltssm_state();
 
 endclass : pcie_phy_rc_monitor_proxy
 
@@ -63,6 +64,10 @@ function void pcie_phy_rc_monitor_proxy::reset_ltssm_tracking();
   cur_config_substate  = CFG_LINKWIDTH_START;
   cur_recovery_substate = RECOVERY_RCVR_LOCK;
 endfunction : reset_ltssm_tracking
+
+function ltssm_state_e pcie_phy_rc_monitor_proxy::get_current_ltssm_state();
+  return cur_state;
+endfunction : get_current_ltssm_state
 
 
 task pcie_phy_rc_monitor_proxy::run_phase(uvm_phase phase);
@@ -229,11 +234,18 @@ task pcie_phy_rc_monitor_proxy::run_phase(uvm_phase phase);
             end
 
             CFG_IDLE: begin
-              pcie_phy_rc_mon_bfm_h.monitor_configuration_idle(next_state);
-              req.rsp_state = next_state;
+              pcie_phy_rc_mon_bfm_h.monitor_configuration_idle(next_state, next_recovery_substate);
+              req.rsp_state             = next_state;
+              req.rsp_config_substate  = CFG_IDLE;
+              req.rsp_recovery_substate = next_recovery_substate;
               if (next_state == DETECT_ST) reset_ltssm_tracking();
+              else if (next_state == RECOVERY_ST) begin
+                cur_state             = RECOVERY_ST;
+                cur_recovery_substate = next_recovery_substate;
+              end
               else cur_state = next_state; // L0_ST
-              `uvm_info(get_type_name(), $sformatf("Monitor Configuration.Idle -> %s", next_state.name()), UVM_MEDIUM)
+              `uvm_info(get_type_name(), $sformatf("Monitor Configuration.Idle -> %s%s", next_state.name(),
+                        (next_state == RECOVERY_ST) ? $sformatf(" substate=%s", next_recovery_substate.name()) : ""), UVM_MEDIUM)
             end
 
             default: begin

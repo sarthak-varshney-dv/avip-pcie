@@ -14,6 +14,10 @@ class pcie_phy_virtual_sequencer extends uvm_sequencer#(uvm_sequence_item);
   //Variable: pcie_phy_ep_ltssm_seqr_h
   pcie_phy_ep_ltssm_sequencer pcie_phy_ep_ltssm_seqr_h;
 
+  // Passive monitor state handles used to synchronize virtual LTSSM flows.
+  pcie_phy_rc_monitor_proxy pcie_phy_rc_mon_proxy_h;
+  pcie_phy_ep_monitor_proxy pcie_phy_ep_mon_proxy_h;
+
   //-------------------------------------------------------
   // Externally defined Tasks and Functions
   //-------------------------------------------------------

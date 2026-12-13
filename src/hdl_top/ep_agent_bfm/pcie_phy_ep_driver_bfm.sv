@@ -2338,6 +2338,10 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
       forever drive_128b130b_ts(tx_content);
     join_none
 
+    // Drop the pre-edge sample at the LTSSM substate boundary before parsing
+    // the first block from the newly started equalization stream.
+    @(epCb);
+
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
 
@@ -2408,6 +2412,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
       forever drive_128b130b_ts(tx_content);
     join_none
 
+    @(epCb);
+
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
 
@@ -2467,11 +2473,13 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
       forever drive_128b130b_ts(tx_content);
     join_none
 
+    @(epCb);
+
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
 
       if (rx_valid && rx_content.id == MOD_TS1_ID &&
-          rx_content.ec_byte == EC_PHASE2 &&
+          rx_content.ec_byte == EC_PHASE3 &&
           rx_content.link_number == configured_link_number) begin
         consec_match_cnt++;
       end
@@ -2525,6 +2533,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     fork
       forever drive_128b130b_ts(tx_content);
     join_none
+
+    @(epCb);
 
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);

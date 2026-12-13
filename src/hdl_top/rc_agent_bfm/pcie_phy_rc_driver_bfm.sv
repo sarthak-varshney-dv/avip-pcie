@@ -2559,6 +2559,10 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
       forever drive_128b130b_ts(tx_content);
     join_none
 
+    // Drop the pre-edge sample at the LTSSM substate boundary before parsing
+    // the first block from the newly started equalization stream.
+    @(rcCb);
+
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
 
@@ -2618,6 +2622,8 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
     fork
       forever drive_128b130b_ts(tx_content);
     join_none
+
+    @(rcCb);
 
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
@@ -2680,6 +2686,8 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
       forever drive_128b130b_ts(tx_content);
     join_none
 
+    @(rcCb);
+
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
 
@@ -2740,6 +2748,8 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
     fork
       forever drive_128b130b_ts(tx_content);
     join_none
+
+    @(rcCb);
 
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
