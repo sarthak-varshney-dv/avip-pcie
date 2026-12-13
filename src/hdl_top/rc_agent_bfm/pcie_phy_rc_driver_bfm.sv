@@ -2081,6 +2081,22 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
   //    RECOVERY   [NEW]
   //-------------------------------------------------------
 
+  task automatic rcvrlock_timeout_exit(input bit saw_link_lane_match);
+    next_recovery_substate = RECOVERY_RCVR_LOCK;
+    if (changed_speed_recovery || (current_speed > GEN1)) begin
+      next_state             = RECOVERY_ST;
+      next_recovery_substate = RECOVERY_SPEED;
+    end
+    else if (saw_link_lane_match && !directed_speed_change) begin
+      next_state            = CONFIG_ST;
+      next_config_substate  = CFG_LINKWIDTH_START;
+    end
+    else begin
+      next_state           = DETECT_ST;
+      next_detect_substate = DETECT_QUIET;
+    end
+  endtask : rcvrlock_timeout_exit
+
   task automatic run_recovery_rcvr_lock();
     ts_ordered_set_bytes_t rx_bytes;
     bit [7:0]               rx_lane_number [0:PCIE_MAX_LANES-1];
@@ -2092,15 +2108,18 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
     modified_ts_bytes_t     mod_rx_content;
     bit                     mod_rx_valid;
     bit                     eieos_aligned;
+    bit                     saw_link_lane_match;
 
     `uvm_info(name, $sformatf("Entering Recovery.RcvrLock at %s, speed_change=%0d",
                                current_speed.name(), directed_speed_change), UVM_MEDIUM)
 
     current_state             = RECOVERY_ST;
     current_recovery_substate = RECOVERY_RCVR_LOCK;
+    next_config_substate      = CFG_LINKWIDTH_START;
 
     consec_rx_match_cnt = 0;
     start_time          = $time;
+    saw_link_lane_match = 1'b0;
 
     // Gen3+ uses 128b/130b TS Ordered Sets at Gen3+ - doesn't drop back to standard
     // format just because another speed step is starting
@@ -2112,8 +2131,7 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         wait_for_128b130b_eieos_alignment(eieos_aligned);
       join
       if (!eieos_aligned) begin
-        next_state           = DETECT_ST;
-        next_detect_substate = DETECT_QUIET;
+        rcvrlock_timeout_exit(saw_link_lane_match);
         return;
       end
       initialize_128b130b_scramblers();
@@ -2141,6 +2159,9 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
 
         lane_match = (mod_rx_content.lane_number == configured_lane_number[0]);
 
+        if (mod_rx_valid && mod_rx_content.link_number == configured_link_number && lane_match)
+          saw_link_lane_match = 1'b1;
+
         if (mod_rx_valid &&
             (mod_rx_content.id == MOD_TS1_ID || mod_rx_content.id == MOD_TS2_ID) &&
             mod_rx_content.data_rate_id[7] == directed_speed_change &&
@@ -2167,10 +2188,9 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         end
 
         if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-          `uvm_error(name, "Recovery.RcvrLock (128b/130b TS) Timeout - returning to Detect")
+          `uvm_warning(name, "Recovery.RcvrLock (128b/130b TS) 24 ms timeout - exit per spec")
           disable fork;
-          next_state           = DETECT_ST;
-          next_detect_substate = DETECT_QUIET;
+          rcvrlock_timeout_exit(saw_link_lane_match);
           return;
         end
       end
@@ -2190,6 +2210,9 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         lane_match = 1'b1;
         for (int l = 0; l < rc_agent_cfg_h.active_lanes; l++)
           if (rx_lane_number[l] != configured_lane_number[l]) lane_match = 1'b0;
+
+        if (rx_valid && rx_bytes.sym1_link_number == configured_link_number && lane_match)
+          saw_link_lane_match = 1'b1;
 
         if (rx_valid &&
             (rx_bytes.sym6_15_identifier[0] == TS1_ID_BYTE || rx_bytes.sym6_15_identifier[0] == TS2_ID_BYTE) &&
@@ -2211,10 +2234,9 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         end
 
         if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-          `uvm_error(name, "Recovery.RcvrLock Timeout - returning to Detect")
+          `uvm_warning(name, "Recovery.RcvrLock 24 ms timeout - exit per spec")
           disable fork;
-          next_state           = DETECT_ST;
-          next_detect_substate = DETECT_QUIET;
+          rcvrlock_timeout_exit(saw_link_lane_match);
           return;
         end
       end
@@ -2289,11 +2311,17 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
           return;
         end
 
-        if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-          `uvm_error(name, "Recovery.RcvrCfg (128b/130b TS) Timeout - returning to Detect")
+        if (($time - start_time) >= (RCVRCFG_TIMEOUT_MS * 1ms)) begin
+          `uvm_warning(name, "Recovery.RcvrCfg (128b/130b TS) 48 ms timeout - exit per spec")
           disable fork;
-          next_state           = DETECT_ST;
-          next_detect_substate = DETECT_QUIET;
+          if (current_speed >= EQ_REQUIRED_MIN_GEN) begin
+            next_state             = RECOVERY_ST;
+            next_recovery_substate = RECOVERY_IDLE;
+          end
+          else begin
+            next_state           = DETECT_ST;
+            next_detect_substate = DETECT_QUIET;
+          end
           return;
         end
       end
@@ -2351,11 +2379,17 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
           return;
         end
 
-        if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-          `uvm_error(name, "Recovery.RcvrCfg Timeout - returning to Detect")
+        if (($time - start_time) >= (RCVRCFG_TIMEOUT_MS * 1ms)) begin
+          `uvm_warning(name, "Recovery.RcvrCfg 48 ms timeout - exit per spec")
           disable fork;
-          next_state           = DETECT_ST;
-          next_detect_substate = DETECT_QUIET;
+          if (current_speed >= EQ_REQUIRED_MIN_GEN) begin
+            next_state             = RECOVERY_ST;
+            next_recovery_substate = RECOVERY_IDLE;
+          end
+          else begin
+            next_state           = DETECT_ST;
+            next_detect_substate = DETECT_QUIET;
+          end
           return;
         end
       end
@@ -2546,11 +2580,11 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         return;
       end
 
-      if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-        `uvm_error(name, "Equalization Phase 0 Timeout - returning to Detect")
+      if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_RC, EQ_PHASE0, current_speed) * 1ms)) begin
+        `uvm_warning(name, "Equalization Phase 0 timeout -> Recovery.Speed")
         disable fork;
-        next_state           = DETECT_ST;
-        next_detect_substate = DETECT_QUIET;
+        next_state             = RECOVERY_ST;
+        next_recovery_substate = RECOVERY_SPEED;
         return;
       end
     end
@@ -2605,11 +2639,11 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         return;
       end
 
-      if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-        `uvm_error(name, "Equalization Phase 1 Timeout - returning to Detect")
+      if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_RC, EQ_PHASE1, current_speed) * 1ms)) begin
+        `uvm_warning(name, "Equalization Phase 1 timeout -> Recovery.Speed")
         disable fork;
-        next_state           = DETECT_ST;
-        next_detect_substate = DETECT_QUIET;
+        next_state             = RECOVERY_ST;
+        next_recovery_substate = RECOVERY_SPEED;
         return;
       end
     end
@@ -2668,11 +2702,11 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         return;
       end
 
-      if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-        `uvm_error(name, "Equalization Phase 2 Timeout - returning to Detect")
+      if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_RC, EQ_PHASE2, current_speed) * 1ms)) begin
+        `uvm_warning(name, "Equalization Phase 2 timeout -> Recovery.Speed")
         disable fork;
-        next_state           = DETECT_ST;
-        next_detect_substate = DETECT_QUIET;
+        next_state             = RECOVERY_ST;
+        next_recovery_substate = RECOVERY_SPEED;
         return;
       end
     end
@@ -2729,11 +2763,11 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         return;
       end
 
-      if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-        `uvm_error(name, "Equalization Phase 3 Timeout - returning to Detect")
+      if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_RC, EQ_PHASE3, current_speed) * 1ms)) begin
+        `uvm_warning(name, "Equalization Phase 3 timeout -> Recovery.Speed")
         disable fork;
-        next_state           = DETECT_ST;
-        next_detect_substate = DETECT_QUIET;
+        next_state             = RECOVERY_ST;
+        next_recovery_substate = RECOVERY_SPEED;
         return;
       end
     end

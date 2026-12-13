@@ -274,6 +274,11 @@ task pcie_phy_ep_monitor_proxy::run_phase(uvm_phase phase);
               `uvm_info(get_type_name(), $sformatf("Monitor Recovery.%s -> state=%s substate=%s",
                         cur_recovery_substate.name(), next_state.name(), next_recovery_substate.name()), UVM_LOW)
               if (next_state == DETECT_ST) reset_ltssm_tracking();
+              else if (next_state == CONFIG_ST) begin
+                cur_state           = CONFIG_ST;
+                cur_config_substate = CFG_LINKWIDTH_START;
+                req.rsp_config_substate = CFG_LINKWIDTH_START;
+              end
               else begin
                 cur_state             = next_state;
                 cur_recovery_substate = next_recovery_substate;

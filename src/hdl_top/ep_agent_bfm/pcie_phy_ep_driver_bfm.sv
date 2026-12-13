@@ -1858,13 +1858,13 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
   //-------------------------------------------------------
   // Recovery timeout exits (PCIe 6.0 spec 4.2.7.4.1 / 4.2.7.4.4)
   //-------------------------------------------------------
-  localparam int unsigned RCVRCFG_TIMEOUT_MS = 48;
-
   // RcvrLock after 24 ms: Speed if speed already changed in this Recovery or above 2.5 GT/s;
   // Configuration if TS with matching Link/Lane seen and no speed change pending; else Detect.
   function automatic void rcvrlock_timeout_exit(output ltssm_state_e next_state,
-                                                 output recovery_substate_e next_recovery_substate);
+                                                 output recovery_substate_e next_recovery_substate,
+                                                 output config_substate_e next_config_substate);
     next_recovery_substate = RECOVERY_RCVR_LOCK;
+    next_config_substate   = CFG_LINKWIDTH_START;
     if (changed_speed_recovery || (current_speed > GEN1)) begin
       next_state             = RECOVERY_ST;
       next_recovery_substate = RECOVERY_SPEED;
@@ -1894,7 +1894,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
   // Task: run_recovery_rcvr_lock
   // -----------------------------------------------------------------------
   task automatic run_recovery_rcvr_lock(output ltssm_state_e     next_state,
-                                         output recovery_substate_e next_recovery_substate);
+                                         output recovery_substate_e next_recovery_substate,
+                                         output config_substate_e next_config_substate);
     ts_ordered_set_bytes_t rx_bytes;
     bit [7:0]               rx_lane_number [0:PCIE_MAX_LANES-1];
     bit                     rx_valid;
@@ -1912,6 +1913,7 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
     consec_rx_match_cnt = 0;
     start_time          = $time;
+    next_config_substate = CFG_LINKWIDTH_START;
     rcvrlock_saw_link_lane_match = 1'b0;
 
     if (current_speed >= EQ_REQUIRED_MIN_GEN) begin
@@ -1922,7 +1924,7 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
         wait_for_128b130b_eieos_alignment(eieos_aligned);
       join
       if (!eieos_aligned) begin
-        rcvrlock_timeout_exit(next_state, next_recovery_substate);
+        rcvrlock_timeout_exit(next_state, next_recovery_substate, next_config_substate);
         return;
       end
       initialize_128b130b_scramblers();
@@ -1980,7 +1982,7 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
         if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
           `uvm_warning(name, "EP: Recovery.RcvrLock 24 ms timeout - exit per spec");
           disable fork;
-          rcvrlock_timeout_exit(next_state, next_recovery_substate);
+          rcvrlock_timeout_exit(next_state, next_recovery_substate, next_config_substate);
           return;
         end
       end
@@ -2028,7 +2030,7 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
         if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
           `uvm_warning(name, "EP: Recovery.RcvrLock 24 ms timeout - exit per spec");
           disable fork;
-          rcvrlock_timeout_exit(next_state, next_recovery_substate);
+          rcvrlock_timeout_exit(next_state, next_recovery_substate, next_config_substate);
           return;
         end
       end
@@ -2367,11 +2369,11 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
         return;
       end
 
-      if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-        `uvm_error(name, "EP: EQ Phase 0 Timeout -> Detect")
+      if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_EP, EQ_PHASE0, current_speed) * 1ms)) begin
+        `uvm_warning(name, "EP: EQ Phase 0 timeout -> Recovery.Speed")
         disable fork;
-        next_state             = DETECT_ST;
-        next_recovery_substate = RECOVERY_EQ_PHASE0;
+        next_state             = RECOVERY_ST;
+        next_recovery_substate = RECOVERY_SPEED;
         return;
       end
     end
@@ -2426,11 +2428,11 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
         return;
       end
 
-      if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-        `uvm_error(name, "EP: EQ Phase 1 Timeout -> Detect")
+      if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_EP, EQ_PHASE1, current_speed) * 1ms)) begin
+        `uvm_warning(name, "EP: EQ Phase 1 timeout -> Recovery.Speed")
         disable fork;
-        next_state             = DETECT_ST;
-        next_recovery_substate = RECOVERY_EQ_PHASE1;
+        next_state             = RECOVERY_ST;
+        next_recovery_substate = RECOVERY_SPEED;
         return;
       end
     end
@@ -2485,11 +2487,11 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
         return;
       end
 
-      if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-        `uvm_error(name, "EP: EQ Phase 2 Timeout -> Detect")
+      if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_EP, EQ_PHASE2, current_speed) * 1ms)) begin
+        `uvm_warning(name, "EP: EQ Phase 2 timeout -> Recovery.Speed")
         disable fork;
-        next_state             = DETECT_ST;
-        next_recovery_substate = RECOVERY_EQ_PHASE2;
+        next_state             = RECOVERY_ST;
+        next_recovery_substate = RECOVERY_SPEED;
         return;
       end
     end
@@ -2545,11 +2547,11 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
         return;
       end
 
-      if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-        `uvm_error(name, "EP: EQ Phase 3 Timeout -> Detect")
+      if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_EP, EQ_PHASE3, current_speed) * 1ms)) begin
+        `uvm_warning(name, "EP: EQ Phase 3 timeout -> Recovery.Speed")
         disable fork;
-        next_state             = DETECT_ST;
-        next_recovery_substate = RECOVERY_EQ_PHASE3;
+        next_state             = RECOVERY_ST;
+        next_recovery_substate = RECOVERY_SPEED;
         return;
       end
     end

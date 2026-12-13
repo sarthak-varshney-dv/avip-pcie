@@ -61,7 +61,7 @@ class pcie_phy_ep_recovery_rcvrcfg_seq extends uvm_sequence #(pcie_phy_ep_tx);
       end
 
       DETECT_ST: begin
-        legal_exit = 1'b1; `uvm_warning(get_type_name(), "RcvrCfg -> Detect (timeout / no valid exit condition)")
+        legal_exit = 1'b1; `uvm_warning(get_type_name(), "RcvrCfg -> Detect (48 ms timeout at Gen1/2 / no valid exit condition)")
         if (req.rsp_detect_substate != DETECT_QUIET)
           `uvm_error(get_type_name(), $sformatf("Detect must be entered at Detect.Quiet, got %s", req.rsp_detect_substate.name()))
       end

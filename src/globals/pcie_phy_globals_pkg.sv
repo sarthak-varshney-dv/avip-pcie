@@ -35,6 +35,7 @@ package pcie_phy_pkg;
   parameter int POLLING_TIMEOUT_MS  = 24;
   parameter int CONFIG_TIMEOUT_MS   = 2;
   parameter int RECOVERY_TIMEOUT_MS = 24;
+  parameter int RCVRCFG_TIMEOUT_MS  = 48;
  
   parameter int TIMEOUT_LINKWIDTH_MS = 24; // Config.Linkwidth.Start/Accept timeout
   parameter int TIMEOUT_LANENUM_MS   = 2;  // Config.Lanenum.Wait/Accept timeout
@@ -286,6 +287,23 @@ package pcie_phy_pkg;
     EQ_PHASE2,
     EQ_PHASE3
   } eq_phase_e;
+
+  // PCIe 6.0 Recovery.Equalization timeout by port/phase. Gen6 doubles
+  // Phase 2 and Phase 3 limits; current effective target remains capped at Gen5.
+  function automatic int unsigned pcie_phy_recovery_eq_timeout_ms(
+      input port_type_e port_type,
+      input eq_phase_e phase,
+      input pcie_gen_e speed);
+    int unsigned timeout_ms;
+    case (phase)
+      EQ_PHASE0: timeout_ms = (port_type == PORT_EP) ? 12 : RECOVERY_TIMEOUT_MS;
+      EQ_PHASE1: timeout_ms = (port_type == PORT_EP) ? 12 : 24;
+      EQ_PHASE2: timeout_ms = (port_type == PORT_EP) ? 24 : 32;
+      default:   timeout_ms = (port_type == PORT_EP) ? 32 : 24;
+    endcase
+    if ((speed >= GEN6) && (phase >= EQ_PHASE2)) timeout_ms *= 2;
+    return timeout_ms;
+  endfunction : pcie_phy_recovery_eq_timeout_ms
  
     //Enum: pipe_rate_e
   // Logical rate request on PIPE

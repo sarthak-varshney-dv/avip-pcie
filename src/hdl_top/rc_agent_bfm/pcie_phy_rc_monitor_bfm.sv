@@ -1389,24 +1389,30 @@ interface pcie_phy_rc_monitor_bfm
 
     // Wait for CONSEC_TS_COUNT matching TS (128b/130b TS at Gen3+, standard TS below).
     // ts2_only=0: TS1 or TS2 (RcvrLock).  ts2_only=1: TS2 only (RcvrCfg).
-    task automatic recovery_wait_ts(input bit ts2_only, input string tag, output bit ok);
+    task automatic recovery_wait_ts(input bit ts2_only, input string tag, output bit ok,
+                                    output bit link_lane_match_seen);
         ts_ordered_set_bytes_t rx_bytes;
         bit [7:0] rx_lane_number [0:PCIE_MAX_LANES-1];
         bit rx_valid;
         int unsigned cnt;
         time start_time;
+        time timeout_window;
         bit lane_match;
         modified_ts_bytes_t mod_rx;
         bit mod_valid;
 
         ok = 1'b0;
+        link_lane_match_seen = 1'b0;
         cnt = 0;
         start_time = $time;
+        timeout_window = (ts2_only ? RCVRCFG_TIMEOUT_MS : RECOVERY_TIMEOUT_MS) * 1ms;
 
         forever begin
             if (current_speed >= EQ_REQUIRED_MIN_GEN) begin
                 monitor_receive_128b130b_ts(mod_rx, mod_valid);
                 lane_match = (mod_rx.lane_number == configured_lane_number[0]);
+                if (mod_valid && mod_rx.link_number == configured_link_number && lane_match)
+                    link_lane_match_seen = 1'b1;
                 if (mod_valid &&
                         ((ts2_only) ? (mod_rx.id == MOD_TS2_ID) : (mod_rx.id == MOD_TS1_ID || mod_rx.id == MOD_TS2_ID)) &&
                         mod_rx.data_rate_id[7] == directed_speed_change &&
@@ -1419,6 +1425,8 @@ interface pcie_phy_rc_monitor_bfm
                 lane_match = 1'b1;
                 for (int l = 0; l < get_active_lanes(); l++)
                     if (rx_lane_number[l] != configured_lane_number[l]) lane_match = 1'b0;
+                if (rx_valid && rx_bytes.sym1_link_number == configured_link_number && lane_match)
+                    link_lane_match_seen = 1'b1;
                 if (rx_valid &&
                         ((ts2_only) ? (rx_bytes.sym6_15_identifier[0] == TS2_ID_BYTE)
                                                 : (rx_bytes.sym6_15_identifier[0] == TS1_ID_BYTE || rx_bytes.sym6_15_identifier[0] == TS2_ID_BYTE)) &&
@@ -1430,16 +1438,34 @@ interface pcie_phy_rc_monitor_bfm
 
             if (cnt >= CONSEC_TS_COUNT) begin ok = 1'b1; return; end
 
-            if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-                `uvm_error(name, $sformatf("%s Monitor Timeout - returning to Detect", tag))
+            if (($time - start_time) >= timeout_window) begin
+                `uvm_warning(name, $sformatf("%s Monitor Timeout after %0d ms", tag,
+                                             ts2_only ? RCVRCFG_TIMEOUT_MS : RECOVERY_TIMEOUT_MS))
                 return;
             end
         end
     endtask : recovery_wait_ts
 
+    function automatic void monitor_rcvrlock_timeout_exit(input bit link_lane_match_seen,
+                                                          output ltssm_state_e next_state,
+                                                          output recovery_substate_e next_recovery_substate);
+        next_recovery_substate = RECOVERY_RCVR_LOCK;
+        if (changed_speed_recovery || (current_speed > GEN1)) begin
+            next_state             = RECOVERY_ST;
+            next_recovery_substate = RECOVERY_SPEED;
+        end
+        else if (link_lane_match_seen && !directed_speed_change) begin
+            next_state = CONFIG_ST;
+        end
+        else begin
+            next_state = DETECT_ST;
+        end
+    endfunction : monitor_rcvrlock_timeout_exit
+
     task automatic monitor_recovery_rcvr_lock(output recovery_substate_e next_recovery_substate,
                                                                                         output ltssm_state_e next_state);
         bit ok;
+        bit link_lane_match_seen;
         current_recovery_substate = RECOVERY_RCVR_LOCK;
         next_recovery_substate    = RECOVERY_RCVR_LOCK;
 
@@ -1451,12 +1477,15 @@ interface pcie_phy_rc_monitor_bfm
         if (current_speed >= EQ_REQUIRED_MIN_GEN) begin
             bit eieos_aligned;
             monitor_wait_for_128b130b_eieos_alignment(eieos_aligned);
-            if (!eieos_aligned) begin next_state = DETECT_ST; return; end
+            if (!eieos_aligned) begin
+                monitor_rcvrlock_timeout_exit(1'b0, next_state, next_recovery_substate);
+                return;
+            end
             // Discard the pre-edge sample of EIEOS's final bit; the TS header
             // is visible to the monitor on the next sampled clock edge.
             @(rcMonCb);
         end
-        recovery_wait_ts(1'b0, "Recovery.RcvrLock", ok);
+        recovery_wait_ts(1'b0, "Recovery.RcvrLock", ok, link_lane_match_seen);
         if (ok) begin
             next_state = RECOVERY_ST;
             if ((current_speed >= EQ_REQUIRED_MIN_GEN) && !equalization_done_this_speed) begin
@@ -1467,20 +1496,30 @@ interface pcie_phy_rc_monitor_bfm
                 next_recovery_substate = RECOVERY_RCVR_CFG;
             end
         end
-        else next_state = DETECT_ST;
+        else monitor_rcvrlock_timeout_exit(link_lane_match_seen, next_state, next_recovery_substate);
     endtask : monitor_recovery_rcvr_lock
 
     task automatic monitor_recovery_rcvr_cfg(output recovery_substate_e next_recovery_substate,
                                                                                       output ltssm_state_e next_state);
         bit ok;
+        bit link_lane_match_seen;
         current_recovery_substate = RECOVERY_RCVR_CFG;
         next_recovery_substate    = RECOVERY_RCVR_CFG;
 
         `uvm_info(name, $sformatf("ENTER Recovery.RcvrCfg at %s, speed_change=%0d",
                                                               current_speed.name(), directed_speed_change), UVM_LOW)
 
-        recovery_wait_ts(1'b1, "Recovery.RcvrCfg", ok);
-        if (!ok) begin next_state = DETECT_ST; return; end
+        recovery_wait_ts(1'b1, "Recovery.RcvrCfg", ok, link_lane_match_seen);
+        if (!ok) begin
+            if (current_speed >= EQ_REQUIRED_MIN_GEN) begin
+                next_state             = RECOVERY_ST;
+                next_recovery_substate = RECOVERY_IDLE;
+            end
+            else begin
+                next_state = DETECT_ST;
+            end
+            return;
+        end
 
         next_state = RECOVERY_ST;
         if (current_speed != pcie_phy_effective_target(rc_agent_cfg_h.target_link_speed)) begin
@@ -1523,6 +1562,7 @@ interface pcie_phy_rc_monitor_bfm
       hold_start = $time;
       while (($time - hold_start) < 800ns) begin
         @(rcMonCb);
+        if (($time - hold_start) >= 800ns) return;
         all_lanes_idle = 1'b1;
         for (int lane = 0; lane < get_active_lanes(); lane++) begin
           if (!((rcMonCb.RX_P[lane] === 1'b0) && (rcMonCb.RX_N[lane] === 1'b0)))
@@ -1598,15 +1638,17 @@ interface pcie_phy_rc_monitor_bfm
         bit [7:0]    exp_ec;
         int unsigned cnt;
         time         start_time;
+        time         timeout_window;
+        eq_phase_e   phase_e;
         recovery_substate_e this_sub;
         recovery_substate_e nxt_sub;
         string       pname;
 
         case (phase)
-            0: begin this_sub = RECOVERY_EQ_PHASE0; nxt_sub = RECOVERY_EQ_PHASE1; exp_ec = EC_PHASE0_1; pname = "Phase 0"; end
-            1: begin this_sub = RECOVERY_EQ_PHASE1; nxt_sub = RECOVERY_EQ_PHASE2; exp_ec = EC_PHASE0_1; pname = "Phase 1"; end
-            2: begin this_sub = RECOVERY_EQ_PHASE2; nxt_sub = RECOVERY_EQ_PHASE3; exp_ec = EC_PHASE2;   pname = "Phase 2"; end
-            default: begin this_sub = RECOVERY_EQ_PHASE3; nxt_sub = RECOVERY_RCVR_LOCK; exp_ec = EC_PHASE3; pname = "Phase 3"; end
+            0: begin this_sub = RECOVERY_EQ_PHASE0; nxt_sub = RECOVERY_EQ_PHASE1; exp_ec = EC_PHASE0_1; pname = "Phase 0"; phase_e = EQ_PHASE0; end
+            1: begin this_sub = RECOVERY_EQ_PHASE1; nxt_sub = RECOVERY_EQ_PHASE2; exp_ec = EC_PHASE0_1; pname = "Phase 1"; phase_e = EQ_PHASE1; end
+            2: begin this_sub = RECOVERY_EQ_PHASE2; nxt_sub = RECOVERY_EQ_PHASE3; exp_ec = EC_PHASE2;   pname = "Phase 2"; phase_e = EQ_PHASE2; end
+            default: begin this_sub = RECOVERY_EQ_PHASE3; nxt_sub = RECOVERY_RCVR_LOCK; exp_ec = EC_PHASE3; pname = "Phase 3"; phase_e = EQ_PHASE3; end
         endcase
 
         current_recovery_substate = this_sub;
@@ -1615,6 +1657,7 @@ interface pcie_phy_rc_monitor_bfm
 
         cnt = 0;
         start_time = $time;
+        timeout_window = pcie_phy_recovery_eq_timeout_ms(PORT_RC, phase_e, current_speed) * 1ms;
         forever begin
             monitor_receive_128b130b_ts(mod_rx, mod_valid);
             if (mod_valid && (mod_rx.id == MOD_TS1_ID || mod_rx.id == MOD_TS2_ID) &&
@@ -1631,9 +1674,10 @@ interface pcie_phy_rc_monitor_bfm
                 next_recovery_substate = nxt_sub;
                 return;
             end
-            if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-                `uvm_error(name, $sformatf("Recovery.Equalization %s Monitor Timeout - returning to Detect", pname))
-                next_state = DETECT_ST;
+            if (($time - start_time) >= timeout_window) begin
+                `uvm_warning(name, $sformatf("Recovery.Equalization %s monitor timeout -> Recovery.Speed", pname))
+                next_state             = RECOVERY_ST;
+                next_recovery_substate = RECOVERY_SPEED;
                 return;
             end
         end

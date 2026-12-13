@@ -213,7 +213,8 @@ task pcie_phy_ep_driver_proxy::run_phase(uvm_phase phase);
         //---------------------------------------------------------------
         LTSSM_TASK_RECOVERY_RCVR_LOCK: begin
           wait_l0_exit();
-          pcie_phy_ep_drv_bfm_h.run_recovery_rcvr_lock(req.rsp_state, req.rsp_recovery_substate);
+          pcie_phy_ep_drv_bfm_h.run_recovery_rcvr_lock(req.rsp_state, req.rsp_recovery_substate,
+                                                        req.rsp_config_substate);
         end
 
         LTSSM_TASK_RECOVERY_RCVR_CFG: begin
