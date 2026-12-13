@@ -152,6 +152,25 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
     return ep_agent_cfg_h.active_lanes;
   endfunction : get_active_lanes
 
+  // Watch for the electrical-idle interval that brackets a Recovery.Speed
+  // rate change while an 8b/10b monitor task is still waiting for TS symbols.
+  task automatic wait_for_monitor_electrical_idle(output bit idle_seen);
+    bit all_lanes_idle;
+    idle_seen = 1'b0;
+    forever begin
+      @(epMonCb);
+      all_lanes_idle = 1'b1;
+      for (int lane = 0; lane < get_active_lanes(); lane++) begin
+        if (!((epMonCb.RX_P[lane] === 1'b0) && (epMonCb.RX_N[lane] === 1'b0)))
+          all_lanes_idle = 1'b0;
+      end
+      if (all_lanes_idle) begin
+        idle_seen = 1'b1;
+        return;
+      end
+    end
+  endtask : wait_for_monitor_electrical_idle
+
   //-------------------------------------------------------
   // Task: wait_for_reset
   //-------------------------------------------------------
@@ -557,7 +576,7 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
   //=======================================================
   // Task: monitor_polling_configuration
   //=======================================================
-  task automatic monitor_polling_configuration(output ltssm_state_e next_state);
+  task automatic monitor_polling_configuration_8b10b(output ltssm_state_e next_state);
     bit [9:0] raw_ts   [0:PCIE_MAX_LANES-1];
     bit [9:0] raw_sym0 [0:PCIE_MAX_LANES-1];
     bit [9:0] raw_sym1 [0:PCIE_MAX_LANES-1];
@@ -650,6 +669,34 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
         next_state = DETECT_ST;
         return;
       end
+    end
+  endtask : monitor_polling_configuration_8b10b
+
+  // Race the normal TS2 parser against Recovery.Speed Electrical Idle. This
+  // lets the passive monitor follow a rate change even if it is still in
+  // Polling.Configuration when the peer leaves 8b/10b signaling.
+  task automatic monitor_polling_configuration(output ltssm_state_e next_state,
+                                                output recovery_substate_e next_recovery_substate);
+    bit partner_idle_seen;
+    partner_idle_seen = 1'b0;
+    next_recovery_substate = RECOVERY_SPEED;
+
+    fork : polling_configuration_or_recovery_speed
+      begin
+        monitor_polling_configuration_8b10b(next_state);
+      end
+      begin
+        wait_for_monitor_electrical_idle(partner_idle_seen);
+      end
+    join_any
+    disable polling_configuration_or_recovery_speed;
+
+    if (partner_idle_seen) begin
+      `uvm_info(name, "Polling.Configuration interrupted by Recovery.Speed Electrical Idle", UVM_LOW)
+      next_state = RECOVERY_ST;
+      next_recovery_substate = RECOVERY_SPEED;
+      symbol_lock_acquired = 1'b0;
+      current_recovery_substate = RECOVERY_SPEED;
     end
   endtask : monitor_polling_configuration
 
@@ -757,8 +804,8 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
   // proposed Link Number (non-PAD) first, then watch for RC to echo it
   // back CONSEC_TS_REQUIRED times.
   //=======================================================
-  task automatic monitor_configuration_linkwidth_start(output config_substate_e next_config_substate,
-                                                         output ltssm_state_e    next_state);
+  task automatic monitor_configuration_linkwidth_start_8b10b(output config_substate_e next_config_substate,
+                                                               output ltssm_state_e    next_state);
     ts_ordered_set_bytes_t rx_bytes;
     bit [7:0] rx_lane_number [0:PCIE_MAX_LANES-1];
     bit rx_valid;
@@ -827,6 +874,36 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
         next_state = DETECT_ST;
         return;
       end
+    end
+  endtask : monitor_configuration_linkwidth_start_8b10b
+
+  // The partner can begin Recovery.Speed while the passive monitor is still
+  // consuming the final Linkwidth.Start TS1s. Watch Electrical Idle in
+  // parallel so the following Gen3 EIEOS/TS stream is not parsed as 8b/10b.
+  task automatic monitor_configuration_linkwidth_start(output config_substate_e next_config_substate,
+                                                         output ltssm_state_e    next_state,
+                                                         output recovery_substate_e next_recovery_substate);
+    bit partner_idle_seen;
+    partner_idle_seen = 1'b0;
+    next_config_substate = CFG_LINKWIDTH_START;
+    next_recovery_substate = RECOVERY_SPEED;
+
+    fork : linkwidth_start_or_recovery_speed
+      begin
+        monitor_configuration_linkwidth_start_8b10b(next_config_substate, next_state);
+      end
+      begin
+        wait_for_monitor_electrical_idle(partner_idle_seen);
+      end
+    join_any
+    disable linkwidth_start_or_recovery_speed;
+
+    if (partner_idle_seen) begin
+      `uvm_info(name, "Configuration.Linkwidth.Start interrupted by Recovery.Speed Electrical Idle", UVM_LOW)
+      next_state = RECOVERY_ST;
+      next_recovery_substate = RECOVERY_SPEED;
+      symbol_lock_acquired = 1'b0;
+      current_recovery_substate = RECOVERY_SPEED;
     end
   endtask : monitor_configuration_linkwidth_start
 

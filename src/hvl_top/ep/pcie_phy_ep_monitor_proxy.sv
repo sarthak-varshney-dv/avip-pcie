@@ -150,9 +150,14 @@ task pcie_phy_ep_monitor_proxy::run_phase(uvm_phase phase);
               `uvm_info(get_type_name(), $sformatf("Monitor Polling.Active -> state=%s substate=%s", next_state.name(), next_polling_substate.name()), UVM_MEDIUM)
             end
             POLLING_CONFIG: begin
-              pcie_phy_ep_mon_bfm_h.monitor_polling_configuration(next_state);
+              pcie_phy_ep_mon_bfm_h.monitor_polling_configuration(next_state, next_recovery_substate);
               req.rsp_state = next_state;
               if (next_state == DETECT_ST) reset_ltssm_tracking();
+              else if (next_state == RECOVERY_ST) begin
+                cur_state             = RECOVERY_ST;
+                cur_recovery_substate = next_recovery_substate;
+                req.rsp_recovery_substate = next_recovery_substate;
+              end
               else begin
                 cur_state           = next_state;
                 cur_config_substate = CFG_LINKWIDTH_START;
@@ -170,10 +175,16 @@ task pcie_phy_ep_monitor_proxy::run_phase(uvm_phase phase);
           case (cur_config_substate)
  
             CFG_LINKWIDTH_START: begin
-              pcie_phy_ep_mon_bfm_h.monitor_configuration_linkwidth_start(next_config_substate, next_state);
+              pcie_phy_ep_mon_bfm_h.monitor_configuration_linkwidth_start(next_config_substate, next_state,
+                                                                           next_recovery_substate);
               req.rsp_state           = next_state;
               req.rsp_config_substate = next_config_substate;
               if (next_state == DETECT_ST) reset_ltssm_tracking();
+              else if (next_state == RECOVERY_ST) begin
+                cur_state             = RECOVERY_ST;
+                cur_recovery_substate = next_recovery_substate;
+                req.rsp_recovery_substate = next_recovery_substate;
+              end
               else begin
                 cur_state           = next_state;
                 cur_config_substate = next_config_substate;
