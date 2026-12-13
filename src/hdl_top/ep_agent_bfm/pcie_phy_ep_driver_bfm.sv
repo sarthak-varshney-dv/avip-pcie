@@ -1940,6 +1940,14 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
         forever drive_128b130b_ts(mod_tx_content);
       join_none
 
+      // Block-framing fix: the EIEOS match completes on the sample of the partner's
+      // final EIEOS bit, but the partner's first TS H0 is only driven two clocks later
+      // (its TS driver starts after the same join and waits for the next edge), so the
+      // line still shows the stale last EIEOS bit for exactly one sample. Skip it so
+      // receive_128b130b_ts() starts reading at the true block boundary (H0).
+      @(epCb);
+
+
       forever begin
         receive_128b130b_ts(mod_rx_content, mod_rx_valid);
 

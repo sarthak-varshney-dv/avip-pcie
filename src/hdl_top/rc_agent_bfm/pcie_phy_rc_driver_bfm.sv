@@ -2081,6 +2081,39 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
   //    RECOVERY   [NEW]
   //-------------------------------------------------------
 
+  // RcvrLock/RcvrCfg timeout exits - mirror of the EP driver so both ports take the
+  // same arc (PCIe Base Spec 4.2.7.4.2 / 4.2.7.4.3).
+  localparam int unsigned RCVRCFG_TIMEOUT_MS = 48;   // Recovery.RcvrCfg timeout (spec: 48 ms)
+  bit rcvrlock_saw_link_lane_match;
+
+  // RcvrLock after 24 ms: Speed if speed already changed in this Recovery or above 2.5 GT/s;
+  // Configuration if TS with matching Link/Lane seen and no speed change pending; else Detect.
+  function automatic void rcvrlock_timeout_exit();
+    if (changed_speed_recovery || (current_speed > GEN1)) begin
+      next_state             = RECOVERY_ST;
+      next_recovery_substate = RECOVERY_SPEED;
+    end
+    else if (rcvrlock_saw_link_lane_match && !directed_speed_change) begin
+      next_state = CONFIG_ST;
+    end
+    else begin
+      next_state           = DETECT_ST;
+      next_detect_substate = DETECT_QUIET;
+    end
+  endfunction : rcvrlock_timeout_exit
+
+  // RcvrCfg after 48 ms: Idle at 8 GT/s and above, Detect at 2.5/5.0 GT/s
+  function automatic void rcvrcfg_timeout_exit();
+    if (current_speed >= EQ_REQUIRED_MIN_GEN) begin
+      next_state             = RECOVERY_ST;
+      next_recovery_substate = RECOVERY_IDLE;
+    end
+    else begin
+      next_state           = DETECT_ST;
+      next_detect_substate = DETECT_QUIET;
+    end
+  endfunction : rcvrcfg_timeout_exit
+
   task automatic run_recovery_rcvr_lock();
     ts_ordered_set_bytes_t rx_bytes;
     bit [7:0]               rx_lane_number [0:PCIE_MAX_LANES-1];
@@ -2101,6 +2134,7 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
 
     consec_rx_match_cnt = 0;
     start_time          = $time;
+    rcvrlock_saw_link_lane_match = 1'b0;
 
     // Gen3+ uses 128b/130b TS Ordered Sets at Gen3+ - doesn't drop back to standard
     // format just because another speed step is starting
@@ -2112,8 +2146,7 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         wait_for_128b130b_eieos_alignment(eieos_aligned);
       join
       if (!eieos_aligned) begin
-        next_state           = DETECT_ST;
-        next_detect_substate = DETECT_QUIET;
+        rcvrlock_timeout_exit();
         return;
       end
       initialize_128b130b_scramblers();
@@ -2131,10 +2164,20 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         forever drive_128b130b_ts(mod_tx_content);
       join_none
 
+      // Block-framing fix: the EIEOS match completes on the sample of the partner's
+      // final EIEOS bit, but the partner's first TS H0 is only driven two clocks later
+      // (its TS driver starts after the same join and waits for the next edge), so the
+      // line still shows the stale last EIEOS bit for exactly one sample. Skip it so
+      // receive_128b130b_ts() starts reading at the true block boundary (H0).
+      @(rcCb);
+
+
       forever begin
         receive_128b130b_ts(mod_rx_content, mod_rx_valid);
 
         lane_match = (mod_rx_content.lane_number == configured_lane_number[0]);
+        if (mod_rx_valid && mod_rx_content.link_number == configured_link_number && lane_match)
+          rcvrlock_saw_link_lane_match = 1'b1;
 
         if (mod_rx_valid &&
             (mod_rx_content.id == MOD_TS1_ID || mod_rx_content.id == MOD_TS2_ID) &&
@@ -2162,10 +2205,9 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         end
 
         if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-          `uvm_error(name, "Recovery.RcvrLock (128b/130b TS) Timeout - returning to Detect")
+          `uvm_warning(name, "Recovery.RcvrLock 24 ms timeout - exit per spec")
           disable fork;
-          next_state           = DETECT_ST;
-          next_detect_substate = DETECT_QUIET;
+          rcvrlock_timeout_exit();
           return;
         end
       end
@@ -2185,6 +2227,9 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         lane_match = 1'b1;
         for (int l = 0; l < rc_agent_cfg_h.active_lanes; l++)
           if (rx_lane_number[l] != configured_lane_number[l]) lane_match = 1'b0;
+
+        if (rx_valid && rx_bytes.sym1_link_number == configured_link_number && lane_match)
+          rcvrlock_saw_link_lane_match = 1'b1;
 
         if (rx_valid &&
             (rx_bytes.sym6_15_identifier[0] == TS1_ID_BYTE || rx_bytes.sym6_15_identifier[0] == TS2_ID_BYTE) &&
@@ -2206,10 +2251,9 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
         end
 
         if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-          `uvm_error(name, "Recovery.RcvrLock Timeout - returning to Detect")
+          `uvm_warning(name, "Recovery.RcvrLock 24 ms timeout - exit per spec")
           disable fork;
-          next_state           = DETECT_ST;
-          next_detect_substate = DETECT_QUIET;
+          rcvrlock_timeout_exit();
           return;
         end
       end
@@ -2284,11 +2328,10 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
           return;
         end
 
-        if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-          `uvm_error(name, "Recovery.RcvrCfg (128b/130b TS) Timeout - returning to Detect")
+        if (($time - start_time) >= (RCVRCFG_TIMEOUT_MS * 1ms)) begin
+          `uvm_warning(name, "Recovery.RcvrCfg 48 ms timeout - exit per spec")
           disable fork;
-          next_state           = DETECT_ST;
-          next_detect_substate = DETECT_QUIET;
+          rcvrcfg_timeout_exit();
           return;
         end
       end
@@ -2346,11 +2389,10 @@ interface pcie_phy_rc_driver_bfm(input  logic pclk,
           return;
         end
 
-        if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
-          `uvm_error(name, "Recovery.RcvrCfg Timeout - returning to Detect")
+        if (($time - start_time) >= (RCVRCFG_TIMEOUT_MS * 1ms)) begin
+          `uvm_warning(name, "Recovery.RcvrCfg 48 ms timeout - exit per spec")
           disable fork;
-          next_state           = DETECT_ST;
-          next_detect_substate = DETECT_QUIET;
+          rcvrcfg_timeout_exit();
           return;
         end
       end
