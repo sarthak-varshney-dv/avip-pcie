@@ -1078,21 +1078,26 @@ interface pcie_phy_rc_monitor_bfm
         end
     endtask : monitor_configuration_lanenum_accept
 
-    task automatic monitor_configuration_complete
+    task automatic monitor_configuration_complete_8b10b
     (
         output config_substate_e next_config_substate,
-        output ltssm_state_e next_state
+        output ltssm_state_e next_state,
+        output recovery_substate_e next_recovery_substate
     );
         ts_ordered_set_bytes_t rx_bytes;
         bit [7:0] rx_lane_number [0:PCIE_MAX_LANES-1];
         bit rx_valid;
         int unsigned consec_ts2_cnt;
+        int unsigned consec_ts1_cnt;
         int unsigned ts_attempt_cnt;
         bit valid_group;
+        bit valid_ts1_group;
 
         `uvm_info(name, "ENTER Configuration.Complete", UVM_LOW)
         consec_ts2_cnt = 0;
+        consec_ts1_cnt = 0;
         ts_attempt_cnt = 0;
+        next_recovery_substate = RECOVERY_RCVR_LOCK;
 
         forever begin
             monitor_receive_ts(rx_bytes, rx_lane_number, rx_valid);
@@ -1105,6 +1110,23 @@ interface pcie_phy_rc_monitor_bfm
 
             for (int l = 0; l < get_active_lanes(); l++)
                 if (rx_lane_number[l] != configured_lane_number[l]) valid_group = 1'b0;
+
+            valid_ts1_group = rx_valid &&
+                              (rx_bytes.sym6_15_identifier[0] == TS1_ID_BYTE) &&
+                              (rx_bytes.sym1_link_number == configured_link_number);
+            for (int l = 0; l < get_active_lanes(); l++)
+                if (rx_lane_number[l] != configured_lane_number[l]) valid_ts1_group = 1'b0;
+
+            if (valid_ts1_group) consec_ts1_cnt++;
+            else consec_ts1_cnt = 0;
+
+            if (consec_ts1_cnt >= CONSEC_TS_REQUIRED) begin
+                `uvm_info(name, "Configuration.Complete interrupted by partner TS1 -> Recovery.RcvrLock", UVM_LOW)
+                next_config_substate = CFG_COMPLETE;
+                next_state = RECOVERY_ST;
+                next_recovery_substate = RECOVERY_RCVR_LOCK;
+                return;
+            end
 
             if (valid_group) consec_ts2_cnt++;
             else consec_ts2_cnt = 0;
@@ -1123,6 +1145,42 @@ interface pcie_phy_rc_monitor_bfm
                 next_state = DETECT_ST;
                 return;
             end
+        end
+    endtask : monitor_configuration_complete_8b10b
+
+    // The partner may already have begun Recovery.Speed while this passive
+    // monitor is still consuming Configuration.Complete TS2s. Observe
+    // Electrical Idle in parallel so the monitor can follow the actual rate
+    // change even when it misses the final TS2-to-L0 interval.
+    task automatic monitor_configuration_complete
+    (
+        output config_substate_e next_config_substate,
+        output ltssm_state_e next_state,
+        output recovery_substate_e next_recovery_substate
+    );
+        bit partner_idle_seen;
+        partner_idle_seen = 1'b0;
+        next_config_substate = CFG_COMPLETE;
+        next_recovery_substate = RECOVERY_RCVR_LOCK;
+
+        fork : configuration_complete_or_recovery_speed
+            begin
+                monitor_configuration_complete_8b10b(next_config_substate, next_state,
+                                                     next_recovery_substate);
+            end
+            begin
+                wait_for_monitor_electrical_idle(partner_idle_seen);
+            end
+        join_any
+        disable configuration_complete_or_recovery_speed;
+
+        if (partner_idle_seen) begin
+            `uvm_info(name, "Configuration.Complete interrupted by Recovery.Speed Electrical Idle", UVM_LOW)
+            next_state = RECOVERY_ST;
+            next_recovery_substate = RECOVERY_SPEED;
+            symbol_lock_acquired = 1'b0;
+            current_recovery_substate = RECOVERY_SPEED;
+            recovery_idle_preobserved = 1'b1;
         end
     endtask : monitor_configuration_complete
 

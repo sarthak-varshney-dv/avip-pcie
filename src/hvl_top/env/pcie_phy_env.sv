@@ -97,8 +97,6 @@ function void pcie_phy_env::connect_phase(uvm_phase phase);
   if (pcie_phy_env_cfg_h.has_virtual_seqr) begin
     pcie_phy_virtual_seqr_h.pcie_phy_rc_ltssm_seqr_h = pcie_phy_rc_agent_h[0].pcie_phy_rc_ltssm_seqr_h;
     pcie_phy_virtual_seqr_h.pcie_phy_ep_ltssm_seqr_h = pcie_phy_ep_agent_h[0].pcie_phy_ep_ltssm_seqr_h;
-    pcie_phy_virtual_seqr_h.pcie_phy_rc_mon_proxy_h = pcie_phy_rc_agent_h[0].pcie_phy_rc_mon_proxy_h;
-    pcie_phy_virtual_seqr_h.pcie_phy_ep_mon_proxy_h = pcie_phy_ep_agent_h[0].pcie_phy_ep_mon_proxy_h;
   end
 
   if (pcie_phy_env_cfg_h.has_scoreboard) begin

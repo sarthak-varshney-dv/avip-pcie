@@ -313,23 +313,7 @@ task pcie_phy_virtual_link_training_seq::body();
     rc_lock_done = 1'b0;
     ep_lock_done = 1'b0;
 
-    // Driver sequences can report L0 before the passive Endpoint monitor has
-    // consumed the final Configuration.Complete/Idle symbols. Do not trigger
-    // Recovery until both monitor proxies have observed L0 as well.
-    begin
-      time monitor_sync_start;
-      monitor_sync_start = $time;
-      while ((p_sequencer.pcie_phy_rc_mon_proxy_h.get_current_ltssm_state() != L0_ST) ||
-             (p_sequencer.pcie_phy_ep_mon_proxy_h.get_current_ltssm_state() != L0_ST)) begin
-        if (($time - monitor_sync_start) >= 100us) begin
-          `uvm_error(get_type_name(), "Monitor proxies did not reach L0 within 100 us; Recovery was not requested")
-          return;
-        end
-        #100ns;
-      end
-    end
-
-    `uvm_info(get_type_name(), "Both monitor proxies reached L0; holding 5us before Recovery", UVM_LOW)
+    `uvm_info(get_type_name(), "Both drivers reported L0; waiting 5us before Recovery orchestration", UVM_LOW)
     #5us;
 
     // run_l0 may clear this shared request, so keep it asserted until both

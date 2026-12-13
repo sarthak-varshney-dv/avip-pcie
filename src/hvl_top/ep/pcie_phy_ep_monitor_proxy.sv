@@ -30,7 +30,6 @@ class pcie_phy_ep_monitor_proxy extends uvm_monitor;
   extern virtual function void connect_phase(uvm_phase phase);
   extern virtual task run_phase(uvm_phase phase);
   extern virtual function void reset_ltssm_tracking();
-  extern function ltssm_state_e get_current_ltssm_state();
  
 endclass : pcie_phy_ep_monitor_proxy
  
@@ -66,11 +65,6 @@ function void pcie_phy_ep_monitor_proxy::reset_ltssm_tracking();
   cur_recovery_substate = RECOVERY_RCVR_LOCK;
 endfunction : reset_ltssm_tracking
 
-function ltssm_state_e pcie_phy_ep_monitor_proxy::get_current_ltssm_state();
-  return cur_state;
-endfunction : get_current_ltssm_state
- 
- 
 task pcie_phy_ep_monitor_proxy::run_phase(uvm_phase phase);
   detect_substate_e  next_detect_substate;
   polling_substate_e next_polling_substate;
@@ -108,6 +102,7 @@ task pcie_phy_ep_monitor_proxy::run_phase(uvm_phase phase);
         cur_state = next_state;
         if (next_state == RECOVERY_ST) begin
           cur_recovery_substate = RECOVERY_RCVR_LOCK;
+          req.rsp_recovery_substate = RECOVERY_RCVR_LOCK;
           pcie_phy_ep_mon_bfm_h.recovery_entry();
           `uvm_info(get_type_name(), "L0 exit -> Recovery.RcvrLock", UVM_LOW)
         end
@@ -234,15 +229,28 @@ task pcie_phy_ep_monitor_proxy::run_phase(uvm_phase phase);
             end
  
             CFG_COMPLETE: begin
-              pcie_phy_ep_mon_bfm_h.monitor_configuration_complete(next_config_substate, next_state);
+              pcie_phy_ep_mon_bfm_h.monitor_configuration_complete(next_config_substate, next_state,
+                                                                    next_recovery_substate);
               req.rsp_state           = next_state;
               req.rsp_config_substate = next_config_substate;
               if (next_state == DETECT_ST) reset_ltssm_tracking();
+              else if (next_state == RECOVERY_ST) begin
+                cur_state             = RECOVERY_ST;
+                cur_recovery_substate = next_recovery_substate;
+                req.rsp_recovery_substate = next_recovery_substate;
+              end
               else begin
                 cur_state           = next_state;
                 cur_config_substate = next_config_substate;
               end
-              `uvm_info(get_type_name(), $sformatf("Monitor Configuration.Complete -> state=%s substate=%s", next_state.name(), next_config_substate.name()), UVM_MEDIUM)
+              if (next_state == RECOVERY_ST) begin
+                `uvm_info(get_type_name(), $sformatf("Monitor Configuration.Complete -> state=%s substate=%s",
+                          next_state.name(), next_recovery_substate.name()), UVM_MEDIUM)
+              end
+              else begin
+                `uvm_info(get_type_name(), $sformatf("Monitor Configuration.Complete -> state=%s substate=%s",
+                          next_state.name(), next_config_substate.name()), UVM_MEDIUM)
+              end
             end
  
             CFG_IDLE: begin
@@ -312,6 +320,9 @@ task pcie_phy_ep_monitor_proxy::run_phase(uvm_phase phase);
  
     end
  
+    if ((req.rsp_state == DETECT_ST) && (cur_detect_substate == DETECT_QUIET))
+      req.rsp_detect_substate = DETECT_QUIET;
+
     ltssm_state_analysis_port.write(req);
     `uvm_info(get_type_name(), "EP PHY monitor transaction published", UVM_MEDIUM);
  

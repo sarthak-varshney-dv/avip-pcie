@@ -257,6 +257,14 @@ task pcie_phy_ep_driver_proxy::run_phase(uvm_phase phase);
                      $sformatf("task_id=%s has no ep driver_bfm task yet - add it to pcie_phy_ep_driver_bfm.sv first",
                                req.task_id.name()))
       endcase
+
+      // These Recovery BFM tasks return only state/recovery-substate fields.
+      // Their Detect timeout exits always enter Detect.Quiet.
+      if (((req.task_id == LTSSM_TASK_RECOVERY_RCVR_LOCK) ||
+           (req.task_id == LTSSM_TASK_RECOVERY_RCVR_CFG)  ||
+           (req.task_id == LTSSM_TASK_RECOVERY_SPEED)) &&
+          (req.rsp_state == DETECT_ST))
+        req.rsp_detect_substate = DETECT_QUIET;
     end
 
     seq_item_port.item_done();

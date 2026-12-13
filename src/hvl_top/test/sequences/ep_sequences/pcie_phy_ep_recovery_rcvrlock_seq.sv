@@ -48,6 +48,8 @@ class pcie_phy_ep_recovery_rcvrlock_seq extends uvm_sequence #(pcie_phy_ep_tx);
 
       CONFIG_ST: begin
         legal_exit = 1'b1; `uvm_info(get_type_name(), "RcvrLock -> Configuration (24 ms timeout, Link/Lane seen, no speed change)", UVM_LOW)
+        if (req.rsp_config_substate != CFG_LINKWIDTH_START)
+          `uvm_error(get_type_name(), $sformatf("Configuration must be entered at Linkwidth.Start, got %s", req.rsp_config_substate.name()))
       end
 
       DETECT_ST: begin
