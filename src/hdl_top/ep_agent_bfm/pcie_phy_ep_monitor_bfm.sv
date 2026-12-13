@@ -784,7 +784,8 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
                   rx_bytes.sym6_15_identifier[0], rx_bytes.sym0_com), UVM_LOW)
 
       if (!link_latched) begin
-        if (rx_valid && rx_bytes.sym1_link_number != PAD_SYMBOL) begin
+        if (rx_valid && rx_bytes.sym6_15_identifier[0] == TS1_ID_BYTE &&
+            rx_bytes.sym1_link_number != PAD_SYMBOL) begin
           configured_link_number = rx_bytes.sym1_link_number;
           link_latched = 1'b1;
           consec_link_match_cnt = 0;
@@ -792,10 +793,22 @@ interface pcie_phy_ep_monitor_bfm(input logic pclk,
         end
       end
       else begin
-        if (rx_valid && rx_bytes.sym1_link_number == configured_link_number &&
-            rx_lane_number[0] == PAD_SYMBOL) begin
-          consec_link_match_cnt++;
-          `uvm_info(name, $sformatf("Linkwidth.Start echo %0d/%0d", consec_link_match_cnt, CONSEC_TS_REQUIRED), UVM_HIGH)
+        if (rx_valid && rx_bytes.sym6_15_identifier[0] == TS1_ID_BYTE &&
+            rx_bytes.sym1_link_number == configured_link_number) begin
+          if (rx_lane_number[0] == PAD_SYMBOL) begin
+            consec_link_match_cnt++;
+            `uvm_info(name, $sformatf("Linkwidth.Start echo %0d/%0d", consec_link_match_cnt, CONSEC_TS_REQUIRED), UVM_HIGH)
+          end
+          else begin
+            // The partner may advance to Linkwidth.Accept before this passive
+            // monitor has observed enough PAD-lane TS1s. Its assigned lane
+            // numbers confirm that Linkwidth.Start is complete; let the
+            // Accept monitor validate the full lane group on the next TS1.
+            `uvm_info(name, "Linkwidth.Start observed assigned lane TS1 -> Linkwidth.Accept", UVM_LOW)
+            next_config_substate = CFG_LINKWIDTH_ACCEPT;
+            next_state = CONFIG_ST;
+            return;
+          end
         end
         else begin
           consec_link_match_cnt = 0;
