@@ -1635,30 +1635,22 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     for (int i = 0; i < 16; i++) payload[(i*8) +: 8] = sym[i];
   endtask : build_128b130b_ts_payload
 
-  // One 130-bit TS block. The TX scrambler state is advanced on a local copy and only
-  // committed after the last bit is on the wire, so a stream that is stopped at a block
-  // boundary (disable fork) never leaves tx_128b130b_lfsr ahead of the partner's RX LFSR.
-  // first_immediate=1 drives H0 on the CURRENT clock edge (no extra @cb), so a stream that
-  // replaces a stopped one is gap-free on the wire and the partner's block framing holds.
-  task automatic drive_128b130b_ts(input modified_ts_bytes_t content,
-                                   input bit first_immediate = 1'b0);
+  task automatic drive_128b130b_ts(input modified_ts_bytes_t content);
     bit [127:0] lane_payload [0:PCIE_MAX_LANES-1];
-    bit [22:0]  lfsr_next    [0:PCIE_MAX_LANES-1];
     bit tx_bit;
     for (int lane = 0; lane < ep_agent_cfg_h.active_lanes; lane++) begin
       bit [7:0] sym_byte;
-      lfsr_next[lane] = tx_128b130b_lfsr[lane];
       build_128b130b_ts_payload(content, configured_lane_number[lane], lane_payload[lane]);
       for (int sym_idx = 0; sym_idx < 16; sym_idx++) begin
         sym_byte = lane_payload[lane][(sym_idx*8) +: 8];
-        if (sym_idx != 0) sym_byte = scramble_128b130b_byte(lfsr_next[lane], sym_byte);
+        if (sym_idx != 0) sym_byte = scramble_128b130b_byte(tx_128b130b_lfsr[lane], sym_byte);
         lane_payload[lane][(sym_idx*8) +: 8] = sym_byte;
-        lfsr_next[lane] = next_128b130b_lfsr(lfsr_next[lane]);
+        tx_128b130b_lfsr[lane] = next_128b130b_lfsr(tx_128b130b_lfsr[lane]);
       end
     end
 
     for (int bit_idx = 0; bit_idx < 130; bit_idx++) begin
-      if (!(first_immediate && (bit_idx == 0))) @(epCb);
+      @(epCb);
       begin
         logic [PCIE_MAX_LANES-1:0] p_bits, n_bits;
         p_bits = '0;
@@ -1674,10 +1666,25 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
         epCb.TX_N <= n_bits;
       end
     end
-
-    for (int lane = 0; lane < ep_agent_cfg_h.active_lanes; lane++)
-      tx_128b130b_lfsr[lane] = lfsr_next[lane];
   endtask : drive_128b130b_ts
+
+  // Keep Recovery TS streams on complete 130-bit block boundaries. The RX
+  // parser can finish a block before the local TX loop does; killing that
+  // loop with disable fork can truncate a block after the TX scrambler has
+  // already advanced for it. A requested stop takes effect after the current
+  // block has fully reached the pins.
+  task automatic drive_128b130b_ts_until_stop(ref modified_ts_bytes_t content,
+                                               ref bit stop_requested,
+                                               ref bit tx_stopped);
+    tx_stopped = 1'b0;
+    forever begin
+      drive_128b130b_ts(content);
+      if (stop_requested) begin
+        tx_stopped = 1'b1;
+        return;
+      end
+    end
+  endtask : drive_128b130b_ts_until_stop
 
   task automatic receive_128b130b_ts(output modified_ts_bytes_t content, output bit valid);
     bit [127:0] payload [0:PCIE_MAX_LANES-1];
@@ -1916,6 +1923,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     modified_ts_bytes_t     mod_tx_content;
     modified_ts_bytes_t     mod_rx_content;
     bit                     mod_rx_valid;
+    bit                     tx_stop_requested;
+    bit                     tx_stopped;
     bit                     eieos_aligned;
 
     current_recovery_substate = RECOVERY_RCVR_LOCK;
@@ -1949,12 +1958,16 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
       mod_tx_content.ec_byte       = EC_DONE;
       mod_tx_content.payload       = 8'h01;
 
+      tx_stop_requested = 1'b0;
+      tx_stopped = 1'b0;
       fork
-        begin
-          drive_128b130b_ts(mod_tx_content, 1'b1);   // first block starts on this edge
-          forever drive_128b130b_ts(mod_tx_content);
-        end
+        drive_128b130b_ts_until_stop(mod_tx_content, tx_stop_requested, tx_stopped);
       join_none
+
+      // The EIEOS detector returns on the sampled final bit, while the first
+      // TS header is driven on the following clock edge. Drain the stale
+      // pre-edge RX sample before receive_128b130b_ts consumes the header.
+      @(epCb);
 
       forever begin
         receive_128b130b_ts(mod_rx_content, mod_rx_valid);
@@ -1976,7 +1989,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
         if (consec_rx_match_cnt >= CONSEC_TS_COUNT) begin
           `uvm_info(name, "EP: Recovery.RcvrLock (128b/130b TS) complete -> RcvrCfg", UVM_HIGH)
-          disable fork;
+          tx_stop_requested = 1'b1;
+          wait (tx_stopped);
           next_state = RECOVERY_ST;
           if ((current_speed >= EQ_REQUIRED_MIN_GEN) && !equalization_done_this_speed) begin
             `uvm_info(name, "EP: Recovery.RcvrLock complete - entering Upstream Equalization Phase 0", UVM_HIGH)
@@ -1990,7 +2004,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
         if (($time - start_time) >= (RECOVERY_TIMEOUT_MS * 1ms)) begin
           `uvm_warning(name, "EP: Recovery.RcvrLock 24 ms timeout - exit per spec");
-          disable fork;
+          tx_stop_requested = 1'b1;
+          wait (tx_stopped);
           rcvrlock_timeout_exit(next_state, next_recovery_substate, next_config_substate);
           return;
         end
@@ -2061,6 +2076,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     modified_ts_bytes_t     mod_tx_content;
     modified_ts_bytes_t     mod_rx_content;
     bit                     mod_rx_valid;
+    bit                     tx_stop_requested;
+    bit                     tx_stopped;
 
     current_recovery_substate = RECOVERY_RCVR_CFG;
     `uvm_info(name, $sformatf("EP: Entering Recovery.RcvrCfg at %s, speed_change=%0d",
@@ -2078,11 +2095,10 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
       mod_tx_content.ec_byte       = EC_DONE;
       mod_tx_content.payload       = 8'h01;
 
+      tx_stop_requested = 1'b0;
+      tx_stopped = 1'b0;
       fork
-        begin
-          drive_128b130b_ts(mod_tx_content, 1'b1);   // first block starts on this edge
-          forever drive_128b130b_ts(mod_tx_content);
-        end
+        drive_128b130b_ts_until_stop(mod_tx_content, tx_stop_requested, tx_stopped);
       join_none
 
       forever begin
@@ -2100,11 +2116,11 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
         end
 
         if (consec_ts2_cnt >= CONSEC_TS_COUNT) begin
-          disable fork;
+          tx_stop_requested = 1'b1;
+          wait (tx_stopped);
           // Continue TS2 transmission so a later-entering partner can collect
           // its required consecutive TS2 set.
-          drive_128b130b_ts(mod_tx_content, 1'b1);
-          repeat (15) drive_128b130b_ts(mod_tx_content);
+          repeat (16) drive_128b130b_ts(mod_tx_content);
           need_another_speed_step = (current_speed != pcie_phy_effective_target(ep_agent_cfg_h.target_link_speed));
           if (need_another_speed_step) begin
             `uvm_info(name, "EP: Recovery.RcvrCfg (128b/130b TS) -> Speed", UVM_HIGH)
@@ -2120,7 +2136,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
         if (($time - start_time) >= (RCVRCFG_TIMEOUT_MS * 1ms)) begin
           `uvm_warning(name, "EP: Recovery.RcvrCfg 48 ms timeout - exit per spec");
-          disable fork;
+          tx_stop_requested = 1'b1;
+          wait (tx_stopped);
           rcvrcfg_timeout_exit(next_state, next_recovery_substate);
           return;
         end
@@ -2329,12 +2346,16 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     modified_ts_bytes_t rx_content;
     bit                 rx_valid;
     int unsigned        consec_match_cnt;
+    int unsigned        rx_debug_count;
     time                start_time;
+    bit                 tx_stop_requested;
+    bit                 tx_stopped;
 
     current_recovery_substate = RECOVERY_EQ_PHASE0;
     `uvm_info(name, "EP: Entering Recovery.EQ Phase 0 (receive RC preset, echo back)", UVM_MEDIUM)
 
     consec_match_cnt = 0;
+    rx_debug_count   = 0;
     start_time       = $time;
     negotiated_tx_preset = 8'h00; 
 
@@ -2347,15 +2368,26 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     tx_content.ec_byte       = EC_PHASE0_1;
     tx_content.payload       = negotiated_tx_preset; 
 
+    tx_stop_requested = 1'b0;
+    tx_stopped = 1'b0;
     fork
-      begin
-        drive_128b130b_ts(tx_content, 1'b1);   // first block starts on this edge
-        forever drive_128b130b_ts(tx_content);
-      end
+      drive_128b130b_ts_until_stop(tx_content, tx_stop_requested, tx_stopped);
     join_none
+
+    // Drop the pre-edge sample at the LTSSM substate boundary before parsing
+    // the first block from the newly started equalization stream.
+    @(epCb);
 
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
+
+      if (rx_debug_count < 4) begin
+        `uvm_info(name, $sformatf("EP EQ0 RX DBG #%0d valid=%0b id=%02h ec=%02h link=%02h lane=%02h rate=%02h payload=%02h",
+                                  rx_debug_count, rx_valid, rx_content.id, rx_content.ec_byte,
+                                  rx_content.link_number, rx_content.lane_number,
+                                  rx_content.data_rate_id, rx_content.payload), UVM_LOW)
+        rx_debug_count++;
+      end
 
       if (rx_valid && rx_content.id == MOD_TS1_ID &&
           rx_content.ec_byte == EC_PHASE0_1 &&
@@ -2379,7 +2411,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
       if (consec_match_cnt >= CONSEC_TS_REQUIRED) begin
         `uvm_info(name, "EP: EQ Phase 0 complete -> Phase 1", UVM_HIGH)
-        disable fork;
+        tx_stop_requested = 1'b1;
+        wait (tx_stopped);
         next_state             = RECOVERY_ST;
         next_recovery_substate = RECOVERY_EQ_PHASE1;
         return;
@@ -2387,7 +2420,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
       if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_EP, EQ_PHASE0, current_speed) * 1ms)) begin
         `uvm_warning(name, "EP: EQ Phase 0 timeout -> Recovery.Speed")
-        disable fork;
+        tx_stop_requested = 1'b1;
+        wait (tx_stopped);
         next_state             = RECOVERY_ST;
         next_recovery_substate = RECOVERY_SPEED;
         return;
@@ -2405,6 +2439,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     bit                 rx_valid;
     int unsigned        consec_match_cnt;
     time                start_time;
+    bit                 tx_stop_requested;
+    bit                 tx_stopped;
 
     current_recovery_substate = RECOVERY_EQ_PHASE1;
     `uvm_info(name, "EP: Entering Recovery.EQ Phase 1 (FS/LF exchange)", UVM_MEDIUM)
@@ -2420,12 +2456,13 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     tx_content.ec_byte       = EC_PHASE0_1;
     tx_content.payload       = 8'h04;
 
+    tx_stop_requested = 1'b0;
+    tx_stopped = 1'b0;
     fork
-      begin
-        drive_128b130b_ts(tx_content, 1'b1);   // first block starts on this edge
-        forever drive_128b130b_ts(tx_content);
-      end
+      drive_128b130b_ts_until_stop(tx_content, tx_stop_requested, tx_stopped);
     join_none
+
+    @(epCb);
 
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
@@ -2441,7 +2478,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
       if (consec_match_cnt >= CONSEC_TS_COUNT) begin
         `uvm_info(name, "EP: EQ Phase 1 complete -> Phase 2", UVM_HIGH)
-        disable fork;
+        tx_stop_requested = 1'b1;
+        wait (tx_stopped);
         next_state             = RECOVERY_ST;
         next_recovery_substate = RECOVERY_EQ_PHASE2;
         return;
@@ -2449,7 +2487,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
       if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_EP, EQ_PHASE1, current_speed) * 1ms)) begin
         `uvm_warning(name, "EP: EQ Phase 1 timeout -> Recovery.Speed")
-        disable fork;
+        tx_stop_requested = 1'b1;
+        wait (tx_stopped);
         next_state             = RECOVERY_ST;
         next_recovery_substate = RECOVERY_SPEED;
         return;
@@ -2467,6 +2506,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     bit                 rx_valid;
     int unsigned        consec_match_cnt;
     time                start_time;
+    bit                 tx_stop_requested;
+    bit                 tx_stopped;
 
     current_recovery_substate = RECOVERY_EQ_PHASE2;
     `uvm_info(name, "EP: Entering Recovery.EQ Phase 2 (RC adjusts EP Tx coeff)", UVM_MEDIUM)
@@ -2482,12 +2523,13 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     tx_content.ec_byte       = EC_PHASE2;
     tx_content.payload       = 8'h07;
 
+    tx_stop_requested = 1'b0;
+    tx_stopped = 1'b0;
     fork
-      begin
-        drive_128b130b_ts(tx_content, 1'b1);   // first block starts on this edge
-        forever drive_128b130b_ts(tx_content);
-      end
+      drive_128b130b_ts_until_stop(tx_content, tx_stop_requested, tx_stopped);
     join_none
+
+    @(epCb);
 
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
@@ -2503,7 +2545,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
       if (consec_match_cnt >= CONSEC_TS_COUNT) begin
         `uvm_info(name, "EP: EQ Phase 2 complete -> Phase 3", UVM_HIGH)
-        disable fork;
+        tx_stop_requested = 1'b1;
+        wait (tx_stopped);
         next_state             = RECOVERY_ST;
         next_recovery_substate = RECOVERY_EQ_PHASE3;
         return;
@@ -2511,7 +2554,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
       if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_EP, EQ_PHASE2, current_speed) * 1ms)) begin
         `uvm_warning(name, "EP: EQ Phase 2 timeout -> Recovery.Speed")
-        disable fork;
+        tx_stop_requested = 1'b1;
+        wait (tx_stopped);
         next_state             = RECOVERY_ST;
         next_recovery_substate = RECOVERY_SPEED;
         return;
@@ -2529,6 +2573,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     bit                 rx_valid;
     int unsigned        consec_match_cnt;
     time                start_time;
+    bit                 tx_stop_requested;
+    bit                 tx_stopped;
 
     current_recovery_substate = RECOVERY_EQ_PHASE3;
     `uvm_info(name, "EP: Entering Recovery.EQ Phase 3 (EP adjusts RC Tx coeff)", UVM_MEDIUM)
@@ -2544,12 +2590,13 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
     tx_content.ec_byte       = EC_PHASE3;
     tx_content.payload       = 8'h09;
 
+    tx_stop_requested = 1'b0;
+    tx_stopped = 1'b0;
     fork
-      begin
-        drive_128b130b_ts(tx_content, 1'b1);   // first block starts on this edge
-        forever drive_128b130b_ts(tx_content);
-      end
+      drive_128b130b_ts_until_stop(tx_content, tx_stop_requested, tx_stopped);
     join_none
+
+    @(epCb);
 
     forever begin
       receive_128b130b_ts(rx_content, rx_valid);
@@ -2565,7 +2612,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
       if (consec_match_cnt >= CONSEC_TS_COUNT) begin
         `uvm_info(name, "EP: EQ Phase 3 complete - EQUALIZATION DONE -> RcvrLock", UVM_LOW)
-        disable fork;
+        tx_stop_requested = 1'b1;
+        wait (tx_stopped);
         equalization_done_this_speed = 1'b1;
         next_state             = RECOVERY_ST;
         next_recovery_substate = RECOVERY_RCVR_LOCK;
@@ -2574,7 +2622,8 @@ interface pcie_phy_ep_driver_bfm(input  logic pclk,
 
       if (($time - start_time) >= (pcie_phy_recovery_eq_timeout_ms(PORT_EP, EQ_PHASE3, current_speed) * 1ms)) begin
         `uvm_warning(name, "EP: EQ Phase 3 timeout -> Recovery.Speed")
-        disable fork;
+        tx_stop_requested = 1'b1;
+        wait (tx_stopped);
         next_state             = RECOVERY_ST;
         next_recovery_substate = RECOVERY_SPEED;
         return;
