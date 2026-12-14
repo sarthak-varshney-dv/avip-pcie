@@ -1593,9 +1593,6 @@ interface pcie_phy_rc_monitor_bfm
                 monitor_rcvrlock_timeout_exit(1'b0, next_state, next_recovery_substate);
                 return;
             end
-            // Discard the pre-edge sample of EIEOS's final bit; the TS header
-            // is visible to the monitor on the next sampled clock edge.
-            @(rcMonCb);
         end
         recovery_wait_ts(1'b0, "Recovery.RcvrLock", ok, link_lane_match_seen);
         if (ok) begin
@@ -1777,9 +1774,6 @@ interface pcie_phy_rc_monitor_bfm
         cnt = 0;
         start_time = $time;
         timeout_window = pcie_phy_recovery_eq_timeout_ms(PORT_RC, phase_e, current_speed) * 1ms;
-        // The preceding substate can return on the final bit of a TS block.
-        // Drain its stale sample so this parser starts at the next block header.
-        @(rcMonCb);
         forever begin
             monitor_receive_128b130b_ts(mod_rx, mod_valid);
             if (mod_valid && (mod_rx.id == MOD_TS1_ID || mod_rx.id == MOD_TS2_ID) &&
